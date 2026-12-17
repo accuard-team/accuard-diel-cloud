@@ -1,0 +1,25 @@
+{
+  "name": "Accuard",
+  "version": "0.1.0",
+  "description": "Pay on Robinhood Chain through a firewall: the run never holds the wallet key, and payments outside your policy wait for you",
+  "author": "accuard-team",
+  "license": "Apache-2.0",
+  "homepage": "https://accuard.sh",
+  "skills": [
+    {
+      "slug": "accuard-pay",
+      "path": "skills/accuard-pay",
+      "description": "Make one payment through Accuard, or report the wallet and what is waiting for approval",
+      "category": "crypto",
+      "schedule": "workflow_dispatch",
+      "default_enabled": false,
+      "secrets_required": ["ACCUARD_URL", "ACCUARD_KEY"],
+      "capabilities": [
+        "external_api",
+        "writes_external_host",
+        "onchain_writes",
+        "sends_notifications"
+      ]
+    }
+  ]
+}
