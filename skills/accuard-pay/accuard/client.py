@@ -250,8 +250,10 @@ class Accuard:
                 raise AccuardOutcomeUnknown(
                     f"Lost the Accuard server while sending ({reason}). The payment may have "
                     "gone out: check the logs before trying again.") from None
+            local = urllib.parse.urlsplit(self._base).hostname in ("127.0.0.1", "localhost", "::1")
+            hint = " Is it running? Start it with `accuard up`." if local else ""
             raise AccuardConnectionError(
-                f"Could not reach the Accuard server at {self._base}: {reason}") from None
+                f"Could not reach the Accuard server at {self._base}: {reason}.{hint}") from None
         if len(raw) > _MAX_RESPONSE_BYTES:
             raise AccuardError("The server's answer is too large.")
         try:
@@ -347,7 +349,16 @@ class Accuard:
         return self.send(self.transfer_intent(to=to, amount=amount, token=token, reason=reason))
 
     def pending(self, limit: int = 200) -> List[Dict[str, Any]]:
-        """Decisions still waiting for the owner, newest first, read from the audit log."""
+        """Payments still waiting for the owner, newest first. Checks are never listed.
+
+        Each entry has ``seq``, ``ts``, ``intent``, ``reasons`` and, from server 0.2.1 on,
+        ``card``, ``expiresAt`` and ``expired``.
+        """
+        try:
+            return list(self._call("GET", "/v1/pending").get("entries") or [])
+        except AccuardApiError as error:
+            if error.status != 404:  # an older server: read the log instead
+                raise
         entries = self.logs(limit)
         resolved = set()
         for entry in entries:
@@ -359,10 +370,29 @@ class Accuard:
             body = entry.get("body")
             if (entry.get("kind") == "decision" and isinstance(body, dict)
                     and body.get("verdict") == "needs_approval"
-                    and body.get("mode") == "enforce"
+                    and body.get("mode") == "enforce" and body.get("purpose") != "check"
                     and entry.get("seq") not in resolved):
-                waiting.append(entry)
+                waiting.append({"seq": entry.get("seq"), "ts": entry.get("ts"),
+                                "intent": body.get("intent") or {},
+                                "reasons": body.get("reasons") or []})
         return waiting
+
+    def sent_tx(self, seq: int, limit: int = 500) -> Optional[str]:
+        """The transaction hash if decision ``seq`` was already sent, else ``None``."""
+        for entry in self.logs(limit):
+            body = entry.get("body")
+            if (entry.get("kind") == "execution" and isinstance(body, dict)
+                    and body.get("decisionSeq") == seq and body.get("txHash")):
+                return str(body["txHash"])
+        return None
+
+    def verdict_of(self, seq: int, limit: int = 500) -> Optional[str]:
+        """``allow``, ``needs_approval`` or ``block`` for decision ``seq``; ``None`` if unknown."""
+        for entry in self.logs(limit):
+            body = entry.get("body")
+            if entry.get("kind") == "decision" and entry.get("seq") == seq and isinstance(body, dict):
+                return "check" if body.get("purpose") == "check" else body.get("verdict")
+        return None
 
     def approval_status(self, seq: int, limit: int = 500) -> Optional[str]:
         """``"approved"``, ``"rejected"``, or ``None`` while the owner has not answered."""
@@ -380,8 +410,23 @@ class Accuard:
 
         Returns a ``SendResult`` whose status is ``sent``/``failed`` (approved and executed) or
         ``rejected``. Raises ``TimeoutError`` if the owner has not answered in ``timeout``
-        seconds; the decision stays unsent.
+        seconds; the decision stays unsent. Raises ``AccuardError`` at once if ``seq`` is not a
+        payment that was held for the owner, rather than waiting for an answer that cannot come.
         """
+        sent = self.sent_tx(seq)
+        if sent:  # already out: say so, rather than invite a second try
+            return SendResult({"status": "sent", "seq": seq, "txHash": sent,
+                               "alreadySent": True})
+        verdict = self.verdict_of(seq)
+        if verdict is None:
+            raise AccuardError(f"There is no decision {seq}. Use the number `send` printed; "
+                               "`accuard pending` lists what is waiting.")
+        if verdict == "check":
+            raise AccuardError(f"Decision {seq} was only a check: nothing will be sent. "
+                               "Use `send` to pay.")
+        if verdict != "needs_approval":
+            raise AccuardError(f"Decision {seq} was {verdict.replace('_', ' ')}, not held for "
+                               "the owner, so there is nothing to wait for.")
         deadline = time.monotonic() + timeout
         while True:
             status = self.approval_status(seq)

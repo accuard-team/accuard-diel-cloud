@@ -4,7 +4,7 @@ This package is the Python client. The agent's script holds an agent key; the wa
 key stays in the Accuard server, which signs only what its policy allowed.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from .client import (  # noqa: E402
     Accuard,

@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from . import __version__, intents, server
+from . import __version__, intents, policyfile, server
 from .client import Accuard, AccuardError, AccuardOutcomeUnknown, Decision, SendResult
 
 EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_BLOCKED, EXIT_FAILED, EXIT_UNKNOWN = 0, 2, 3, 4, 5, 6
@@ -72,7 +72,9 @@ def _decision_lines(decision: Decision) -> List[str]:
     out = [title[decision.decision] + (f"  (decision {decision.seq})"
                                        if decision.seq is not None else "")]
     out += [f"  - {r.message}  [{r.code}]" for r in decision.reasons]
-    out += _card_lines(decision.card)
+    said = {r.message for r in decision.reasons}
+    out += [line for line in _card_lines(decision.card)
+            if not line.startswith("  Warning:") or line[len("  Warning:      "):] not in said]
     return out
 
 
@@ -82,7 +84,9 @@ def _decision_exit(decision: Decision) -> int:
 
 def _send_lines(result: SendResult) -> List[str]:
     if result.status == "sent":
-        out = [f"SENT  {result.tx_hash}"]
+        again = " (already sent earlier; do not send it again)" if result.raw.get(
+            "alreadySent") else ""
+        out = [f"SENT  {result.tx_hash}{again}"]
         if result.receipt:
             out.append(f"  receipt: {result.receipt.get('status')} "
                        f"in block {result.receipt.get('blockNumber')}")
@@ -184,6 +188,62 @@ def cmd_up(args: argparse.Namespace) -> int:
     return server.up(_folder(args))
 
 
+def cmd_allow(args: argparse.Namespace) -> int:
+    done = policyfile.allow_address(_folder(args), args.address, args.label)
+    address = intents.checksum_address(done["address"])
+    _emit(args, done, [
+        (f"Allowed {address}: the agent may pay it within your limits without asking."
+         if done["added"] else f"{address} was already allowed."),
+        f"Restart `accuard up{_where(args)}` to apply it.",
+    ])
+    return EXIT_OK
+
+
+def cmd_token_add(args: argparse.Namespace) -> int:
+    folder = _folder(args)
+    done = policyfile.add_token(folder, args.address, max_per_tx=args.max_per_tx,
+                                daily_cap=args.daily_cap, untrusted_max=args.untrusted_max,
+                                rpc=policyfile.rpc_for(folder, args.rpc_url))
+    d, sym = done["decimals"], done["symbol"]
+    if done.get("updated"):
+        _emit(args, done, [
+            f"{sym} was already listed. Its new code is now listed too: "
+            + ", ".join(intents.checksum_address(a) for a in done["runs"]),
+            f"Its limits are unchanged. Restart `accuard up{_where(args)}` to apply it.",
+        ])
+        return EXIT_OK
+    lines = [
+        f"Added {sym} ({intents.checksum_address(done['address'])}, {d} decimals):",
+        f"  {intents.format_units(done['maxPerTx'], d)} {sym} per payment, "
+        f"{intents.format_units(done['dailyCap'], d)} {sym} per day, at most "
+        f"{intents.format_units(done['untrustedMaxPerTx'], d)} {sym} to a new address "
+        "with your approval.",
+    ]
+    if done["runs"]:
+        lines.append("  It is a proxy. Also listed, as the code it runs: "
+                     + ", ".join(intents.checksum_address(a) for a in done["runs"]))
+        lines.append("  If the token is upgraded, its payments wait for you until you run this "
+                     "again with the new code listed.")
+    lines.append(f"Restart `accuard up{_where(args)}` to apply it.")
+    _emit(args, done, lines)
+    return EXIT_OK
+
+
+def _where(args: argparse.Namespace) -> str:
+    if args.dir:
+        return f" --dir '{args.dir}'"
+    return " --network mainnet" if args.network == "mainnet" else ""
+
+
+def _balance_lines(raw: Dict[str, Any]) -> List[str]:
+    if not str(raw.get("balance", "")).isdigit():
+        return []
+    native = raw.get("native") or {}
+    amount = intents.format_units(int(raw["balance"]), int(native.get("decimals", 18)))
+    empty = "  (send some before the agent can pay)" if int(raw["balance"]) == 0 else ""
+    return [f"balance  {amount} {native.get('symbol', 'ETH')}{empty}"]
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     acc = _either_client(args)
     acc.health()
@@ -193,7 +253,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"agent    {wallet.agent_id}",
         f"wallet   {intents.checksum_address(wallet.address)}",
         f"chain    {wallet.chain_id}",
-    ])
+    ] + _balance_lines(wallet.raw))
     return EXIT_OK
 
 
@@ -235,7 +295,28 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_execute(args: argparse.Namespace) -> int:
-    result = _client(args).send_approved(args.seq)
+    acc = _client(args)
+    sent = acc.sent_tx(args.seq)
+    if sent:
+        result = SendResult({"status": "sent", "seq": args.seq, "txHash": sent,
+                             "alreadySent": True})
+        _emit(args, result.raw, _send_lines(result))
+        return EXIT_OK
+    verdict = acc.verdict_of(args.seq)
+    if verdict is None:
+        raise AccuardError(f"There is no decision {args.seq}. Use the number `send` printed.")
+    if verdict == "needs_approval":
+        answer = acc.approval_status(args.seq)
+        if answer == "rejected":
+            result = SendResult({"status": "rejected", "seq": args.seq})
+            _emit(args, result.raw, _send_lines(result))
+            return EXIT_FAILED
+        if answer is None:
+            _emit(args, {"status": "needs_approval", "seq": args.seq},
+                  [f"Decision {args.seq} is still waiting for the owner. Nothing was sent.",
+                   f"  Or wait for the answer:  accuard wait {args.seq}"])
+            return EXIT_HELD
+    result = acc.send_approved(args.seq)
     _emit(args, result.raw, _send_lines(result))
     return _send_exit(result)
 
@@ -251,19 +332,27 @@ def cmd_wait(args: argparse.Namespace) -> int:
     return _send_exit(result)
 
 
+def _ago(seconds: int) -> str:
+    return f"{seconds}s ago" if seconds < 120 else f"{seconds // 60} min ago"
+
+
 def cmd_pending(args: argparse.Namespace) -> int:
     waiting = _either_client(args).pending()
     lines = []
     now = time.time() * 1000
     for entry in waiting:
-        body = entry.get("body") or {}
-        intent = body.get("intent") or {}
+        intent = entry.get("intent") or {}
         age = max(0, int((now - (entry.get("ts") or now)) / 1000))
-        lines.append(f"decision {entry.get('seq')}  ({age}s ago)  to {intent.get('to')}  "
-                     f"value {intent.get('value')}")
+        value, data = intent.get("value"), intent.get("data")
+        expected = (entry.get("card") or {}).get("expected") or []
+        what = ("; ".join(expected) if expected
+                else f"to {intent.get('to')}: a contract call" if data not in (None, "0x")
+                else f"send {intents.format_units(int(value or 0), 18)} ETH to {intent.get('to')}")
+        late = "  EXPIRED: approving it no longer works" if entry.get("expired") else ""
+        lines.append(f"decision {entry.get('seq')}  ({_ago(age)})  {what}{late}")
         if intent.get("reason"):
             lines.append(f"  Agent says: {intent['reason']}")
-        lines += [f"  - {r.get('message')}  [{r.get('code')}]" for r in body.get("reasons") or []]
+        lines += [f"  - {r.get('message')}  [{r.get('code')}]" for r in entry.get("reasons") or []]
     _emit(args, waiting, lines or ["Nothing is waiting for approval."])
     return EXIT_OK
 
@@ -277,7 +366,8 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     if result.get("newlyKnown"):
         lines.append(f"  now known addresses: {', '.join(result['newlyKnown'])}")
     if approved:
-        lines.append(f"  The agent sends it with:  accuard execute {args.seq}")
+        lines.append(f"  If the agent is not already waiting for it, it sends it with:  "
+                     f"accuard execute {args.seq}  (within 10 minutes)")
     _emit(args, result, lines)
     return EXIT_OK
 
@@ -339,6 +429,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--network", choices=("testnet", "mainnet"), default="testnet")
     p.add_argument("--dir", help="the folder `accuard init` made")
     p.set_defaults(run=cmd_up)
+
+    def owner_files(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--network", choices=("testnet", "mainnet"), default="testnet")
+        p.add_argument("--dir", help="the folder `accuard init` made")
+
+    p = sub.add_parser("allow", help="let the agent pay an address without asking each time")
+    p.add_argument("address")
+    p.add_argument("--label", default="Allowed by the owner", help="a note for the log")
+    owner_files(p)
+    p.set_defaults(run=cmd_allow)
+
+    p = sub.add_parser("token", help="let the agent pay in an ERC-20 token")
+    token = p.add_subparsers(dest="token_command", required=True, metavar="action")
+    p = token.add_parser("add", help="add a token and its limits, reading it from the chain")
+    p.add_argument("address")
+    p.add_argument("--max-per-tx", required=True, metavar="AMOUNT", help="e.g. 0.5")
+    p.add_argument("--daily-cap", required=True, metavar="AMOUNT", help="e.g. 2")
+    p.add_argument("--untrusted-max", metavar="AMOUNT",
+                   help="most you may approve to a new address (default: --max-per-tx)")
+    p.add_argument("--rpc-url", help="default: the one in config.json")
+    owner_files(p)
+    p.set_defaults(run=cmd_token_add)
 
     sub.add_parser("status", help="is the server up, and which wallet is this").set_defaults(
         run=cmd_status)

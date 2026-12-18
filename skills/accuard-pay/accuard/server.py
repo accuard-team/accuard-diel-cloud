@@ -20,7 +20,7 @@ from .client import AccuardError
 
 MIN_NODE = 24
 #: The server version this client was tested with. Never "latest": it handles a wallet.
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.2.1"
 
 
 def default_dir(network: str) -> Path:
@@ -123,7 +123,9 @@ def up(folder: Path) -> int:
     folder = folder.expanduser().absolute()
     config, wallet = folder / "config.json", folder / "wallet.env"
     if not config.is_file() or not wallet.is_file():
-        raise AccuardError(f"No agent in {folder}. Run `accuard init` first.")
+        first = "accuard init" + (" --network mainnet --real-funds"
+                                  if folder.name == "mainnet" else "")
+        raise AccuardError(f"No agent in {folder}. Run `{first}` first.")
     if os.name == "posix" and wallet.stat().st_mode & 0o077:
         raise AccuardError(f"Other users can read {wallet}. Run: chmod 600 '{wallet}'")
     if not _has_anvil():
